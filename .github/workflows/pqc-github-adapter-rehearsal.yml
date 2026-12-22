@@ -26,12 +26,14 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C upstream rev-parse HEAD)" = "4807aa17d3a986ccd43b47821133c9fac01242f2"
+          cp -a upstream "$RUNNER_TEMP/eggfetch-source"
           python3 - <<'PY'
           from pathlib import Path
+          import os
           p = Path("crates/eggpack-github/Cargo.toml")
           s = p.read_text()
           old = 'eggfetch-core = { version = "0.4.0", default-features = false, features = ["standard-http1", "tls-rustls", "tls-native-roots", "json"] }'
-          new = 'eggfetch-core = { path = "../../upstream/crates/eggfetch-core", default-features = false, features = ["standard-http1", "tls-rustls", "tls-native-roots", "json", "tls-aws-lc-pqc"] }'
+          new = 'eggfetch-core = { path = "' + os.environ["RUNNER_TEMP"] + '/eggfetch-source/crates/eggfetch-core", default-features = false, features = ["standard-http1", "tls-rustls", "tls-native-roots", "json", "tls-aws-lc-pqc"] }'
           assert s.count(old) == 1
           p.write_text(s.replace(old, new))
           # The only staged production-source edit in the disposable checkout
@@ -60,7 +62,7 @@ jobs:
               }
           }
           """)
-          p = Path("upstream/crates/eggfetch-cli/examples/pqc_release_peer.rs")
+          p = Path(os.environ["RUNNER_TEMP"]) / "eggfetch-source/crates/eggfetch-cli/examples/pqc_release_peer.rs"
           s = p.read_text()
           old = r'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
           body = '{"object":{"sha":"' + "a"*40 + '","type":"commit"}}'
@@ -68,11 +70,11 @@ jobs:
           assert s.count(old) == 1
           p.write_text(s.replace(old, new))
           PY
-          cargo build --locked --manifest-path upstream/Cargo.toml -p eggfetch-cli --example pqc_release_peer
+          cargo build --locked --manifest-path "$RUNNER_TEMP/eggfetch-source/Cargo.toml" -p eggfetch-cli --example pqc_release_peer
       - name: Exercise real GitHub adapter against only private local HTTPS
         run: |
           set -euo pipefail
-          peer="$PWD/upstream/target/debug/examples/pqc_release_peer"
+          peer="$RUNNER_TEMP/eggfetch-source/target/debug/examples/pqc_release_peer"
           work="$(mktemp -d)"
           pid=""
           trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
