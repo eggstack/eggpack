@@ -1,0 +1,95 @@
+name: EggPack exact EggFetch GitHub adapter PQC rehearsal
+on:
+  push:
+    branches: [work/pqc-github-adapter-rehearsal]
+    paths: [.github/workflows/pqc-github-adapter-rehearsal.yml]
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: eggstack/eggfetch
+          ref: 4807aa17d3a986ccd43b47821133c9fac01242f2
+          path: upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.89.0"
+      - name: Prepare exact unpublished dependency and local-only fixtures
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream rev-parse HEAD)" = "4807aa17d3a986ccd43b47821133c9fac01242f2"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/eggpack-github/Cargo.toml")
+          s = p.read_text()
+          old = 'eggfetch-core = { version = "0.4.0", default-features = false, features = ["standard-http1", "tls-rustls", "tls-native-roots", "json"] }'
+          new = 'eggfetch-core = { path = "../../upstream/crates/eggfetch-core", default-features = false, features = ["standard-http1", "tls-rustls", "tls-native-roots", "json", "tls-aws-lc-pqc"] }'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          # The only staged production-source edit in the disposable checkout
+          # makes the real read-only API adapter unable to reach GitHub.
+          p = Path("crates/eggpack-github/src/lib.rs")
+          s = p.read_text()
+          old = 'const API_BASE: &str = "https://api.github.com";'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, 'const API_BASE: &str = env!("EGGPACK_PQC_FIXTURE_BASE");'))
+          p = Path("crates/eggpack-github/src/tests.rs")
+          with p.open("a") as f:
+              f.write("""
+          #[tokio::test]
+          async fn pqc_rehearsal_real_get_ref() {
+              use super::GithubApi;
+              let peer = super::EggfetchTransport::new(
+                  "synthetic-local-fixture-token".into(), 10, 1024
+              ).unwrap();
+              let result = peer.get_ref("fixture", "widget", "v1.0.0").await;
+              if std::env::var("EGGPACK_EXPECT_TRUST").as_deref() == Ok("yes") {
+                  let result = result.unwrap();
+                  assert_eq!(result.sha, "a".repeat(40));
+                  assert_eq!(result.kind, "commit");
+              } else {
+                  assert!(result.is_err(), "untrusted HTTPS peer accepted");
+              }
+          }
+          """)
+          p = Path("upstream/crates/eggfetch-cli/examples/pqc_release_peer.rs")
+          s = p.read_text()
+          old = r'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+          body = '{"object":{"sha":"' + "a"*40 + '","type":"commit"}}'
+          new = rf'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n' + body.replace('"', r'\"')
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PY
+          cargo build --locked --manifest-path upstream/Cargo.toml -p eggfetch-cli --example pqc_release_peer
+      - name: Exercise real GitHub adapter against only private local HTTPS
+        run: |
+          set -euo pipefail
+          peer="$PWD/upstream/target/debug/examples/pqc_release_peer"
+          work="$(mktemp -d)"
+          pid=""
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
+          for mode in mixed classical; do
+            root="$work/$mode"; mkdir -p "$root"
+            "$peer" "$root" "$mode" > "$root/peer.log" 2>&1 &
+            pid=$!
+            for i in $(seq 1 50); do test -s "$root/port" && break; sleep .1; done
+            test -s "$root/port"
+            export EGGPACK_PQC_FIXTURE_BASE="https://localhost:$(cat "$root/port")"
+            SSL_CERT_FILE="$root/ca.pem" EGGPACK_EXPECT_TRUST=yes cargo test -p eggpack-github --lib tests::pqc_rehearsal_real_get_ref -- --exact
+            if [ "$mode" = mixed ]; then grep -Fx 'group=X25519MLKEM768' "$root/peer.log"; else grep -Fx 'group=X25519' "$root/peer.log"; fi
+            env -u SSL_CERT_FILE EGGPACK_EXPECT_TRUST=no cargo test --locked -p eggpack-github --lib tests::pqc_rehearsal_real_get_ref -- --exact
+            test "$(grep -c '^group=' "$root/peer.log")" = 1
+            cargo tree --locked -p eggpack-github -e features -i eggfetch-core | tee "$root/features.txt"
+            grep -F 'eggfetch-core feature "tls-aws-lc-pqc"' "$root/features.txt"
+            if grep -F 'eggfetch-core feature "http3"' "$root/features.txt"; then exit 1; fi
+            SSL_CERT_FILE="$root/ca.pem" cargo test --locked -p eggpack-github --lib tests::lean_eggfetch_client_talks_to_loopback_without_retry_redirect -- --exact
+            kill "$pid"; wait "$pid" || true; pid=""
+          done
