@@ -172,14 +172,23 @@ jobs:
           work="$RUNNER_TEMP/eggpack-https"
           python3 -u "$work/peer.py" "$work" > "$work/peer.log" 2>&1 &
           pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          anchor="/usr/local/share/ca-certificates/eggpack-private-rehearsal.crt"
+          test ! -e "$anchor"
+          cleanup() {
+            cat "$work/peer.log" || true
+            kill "$pid" 2>/dev/null || true
+            if test -e "$anchor"; then sudo rm -f "$anchor"; sudo update-ca-certificates --fresh >/dev/null; fi
+          }
+          trap cleanup EXIT
           for i in $(seq 1 50); do test -s "$work/port" && break; sleep .1; done
           test -s "$work/port"
           export EGGPACK_FIXTURE_BASE="https://127.0.0.1:$(cat "$work/port")"
           env -u SSL_CERT_FILE -u SSL_CERT_DIR -u GITHUB_TOKEN EGGPACK_EXPECT_TRUST=no cargo test --locked -p eggpack-github --lib tests::registry_rehearsal_actual_adapter_https -- --exact --nocapture
           grep -E '^TLS_REFUSED .*(UNKNOWN_CA|BAD_CERTIFICATE|CERTIFICATE_UNKNOWN)' "$work/peer.log"
           if grep -E '^(GET_OK|POST_OK)' "$work/peer.log"; then exit 1; fi
-          env -u SSL_CERT_DIR -u GITHUB_TOKEN SSL_CERT_FILE="$work/ca.pem" EGGPACK_EXPECT_TRUST=yes cargo test --locked -p eggpack-github --lib tests::registry_rehearsal_actual_adapter_https -- --exact --nocapture
+          sudo install -m 0644 "$work/ca.pem" "$anchor"
+          sudo update-ca-certificates >/dev/null
+          env -u SSL_CERT_FILE -u SSL_CERT_DIR -u GITHUB_TOKEN EGGPACK_EXPECT_TRUST=yes cargo test --locked -p eggpack-github --lib tests::registry_rehearsal_actual_adapter_https -- --exact --nocapture
           cat "$work/peer.log"
           test "$(grep -c '^GET_OK TLSv1.3$' "$work/peer.log")" = 1
           for name in fixture.bin redirect.bin gateway.bin; do
